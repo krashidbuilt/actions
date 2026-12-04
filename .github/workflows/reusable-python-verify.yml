@@ -1,0 +1,43 @@
+name: Reusable Python Verify
+
+# Runs a Python repo's own check command (lint, types, tests) with uv, so the
+# repo's command stays the one source of truth: CI runs exactly what people run
+# locally, and adding a check means changing the repo, not this workflow.
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: "The repo's single check command, e.g. uv run --locked python tools/check.py"
+        type: string
+        required: true
+      python_version:
+        description: "Python to run under (UV_PYTHON). Empty = the repo's .python-version / requires-python"
+        type: string
+        default: ""
+      uv_version:
+        description: "uv release to install (pinned, so every run checks the same way)"
+        type: string
+        default: "0.12.17"
+      working_directory:
+        type: string
+        default: "."
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv ${{ inputs.uv_version }}
+        run: |
+          curl -LsSf "https://astral.sh/uv/${{ inputs.uv_version }}/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          UV_PYTHON: ${{ inputs.python_version }}
+        run: |
+          [ -n "$UV_PYTHON" ] || unset UV_PYTHON
+          uv --version
+          ${{ inputs.command }}
