@@ -247,6 +247,59 @@ describe("brief parser", () => {
       "outside 'numbers:' or 'links:'",
     ],
     ["inline list value", BRIEF.replace("numbers:", "numbers: 3"), "takes '  - label: value' items"],
+    [
+      "link path with ..",
+      BRIEF.replace("https://git.example.com/o/r/pulls/20", "/passport/../x/"),
+      "line 11: a link path is",
+    ],
+    [
+      "link path with //",
+      BRIEF.replace("https://git.example.com/o/r/pulls/20", "/passport//x/"),
+      "line 11: a link path is",
+    ],
+    [
+      "3D review host in links",
+      BRIEF.replace("https://git.example.com/o/r/pulls/20", "https://3d.krashidbuilt.com/passport/aaa1111/"),
+      "line 11: https://3d.krashidbuilt.com/passport/aaa1111/ is on the staff host 3d.krashidbuilt.com, which clients must never see; link the page by its path instead: /passport/aaa1111/",
+    ],
+    [
+      "another krashidbuilt host in links",
+      BRIEF.replace("https://git.example.com/o/r/pulls/20", "https://design.krashidbuilt.com/x"),
+      "line 11: https://design.krashidbuilt.com/x shows the internal host design.krashidbuilt.com to clients",
+    ],
+    [
+      "krashidbuilt host in a link label",
+      BRIEF.replace("PR #20:", "git.dsm.krashidbuilt.com PR:"),
+      "line 11: link label: 'git.dsm.krashidbuilt.com' is visible text",
+    ],
+    [
+      "bare krashidbuilt URL in the body",
+      BRIEF.replace("- The cover is thinner.", "- See https://3d.krashidbuilt.com/passport/aaa1111/ for the old one."),
+      "line 19: '3d.krashidbuilt.com' is visible text, and clients must never see a krashidbuilt.com address",
+    ],
+    [
+      "krashidbuilt URL as a markdown link label",
+      BRIEF.replace("[README](https://git.example.com/x)", "[git.dsm.krashidbuilt.com/o/r](https://git.example.com/x)"),
+      "line 24: 'git.dsm.krashidbuilt.com' is visible text",
+    ],
+    [
+      "krashidbuilt URL in a code span",
+      BRIEF.replace("`face keys`", "`https://git.dsm.krashidbuilt.com/o/r`"),
+      "line 28: 'git.dsm.krashidbuilt.com' is visible text",
+    ],
+    [
+      "3D review host as a markdown link target",
+      BRIEF.replace(
+        "[README](https://git.example.com/x)",
+        "[the old one](https://3d.krashidbuilt.com/passport/aaa1111/)",
+      ),
+      "line 24: link target: https://3d.krashidbuilt.com/passport/aaa1111/ is on the staff host 3d.krashidbuilt.com, which clients must never see; link the page by its path instead: /passport/aaa1111/",
+    ],
+    [
+      "krashidbuilt host in the summary",
+      BRIEF.replace(/^summary:.*$/m, "summary: Compare with 3d.krashidbuilt.com/passport/aaa1111/"),
+      "'summary': '3d.krashidbuilt.com' is visible text",
+    ],
     ["missing section", BRIEF.replace("## Limitations", "## Caveats"), "missing section '## Limitations'"],
     [
       "empty section",
@@ -260,6 +313,40 @@ describe("brief parser", () => {
     const r = py(["brief", "validate", briefFile("bad.md", text)]);
     expect(r.status).toBe(1);
     expect(r.stdout).toContain(message);
+  });
+
+  test("links take a same-site path, a staff-only host and an external URL", () => {
+    const text = BRIEF.replace(
+      "links:\n",
+      "links:\n  - Previous: /passport/aaa1111/\n  - Gitea: https://git.dsm.krashidbuilt.com/o/r/pulls/7\n" +
+        "  - Datasheet: https://www.example.org/switch.pdf\n",
+    ).replace(
+      "- The cover is thinner.",
+      "- The cover is thinner than [the last one](/passport/aaa1111/), see [PR 7](https://git.dsm.krashidbuilt.com/o/r/pulls/7).",
+    );
+    const out = join(tmp, "brief.json");
+    const r = py(
+      ["brief", "build", briefFile("ok.md", text), "--project", "passport", "--rev", "bbb2222"].concat([
+        "--at",
+        "2026-11-05T10:00:00Z",
+        "--out",
+        out,
+      ]),
+    );
+    expect(r.stdout + r.stderr).not.toContain("error");
+    expect(r.status).toBe(0);
+    expect(JSON.parse(readFileSync(out, "utf-8")).links.slice(0, 3)).toEqual([
+      { label: "Previous", url: "/passport/aaa1111/" },
+      { label: "Gitea", url: "https://git.dsm.krashidbuilt.com/o/r/pulls/7" },
+      { label: "Datasheet", url: "https://www.example.org/switch.pdf" },
+    ]);
+  });
+
+  test("a fenced code block is visible text, link and all", () => {
+    const text = BRIEF.replace("| a | b |", "```\n[x](https://git.dsm.krashidbuilt.com/o/r)\n```\n\n| a | b |");
+    const r = py(["brief", "validate", briefFile("fence.md", text)]);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("line 35: 'git.dsm.krashidbuilt.com' is visible text");
   });
 
   test("validate reports every file and fails when any is bad", () => {
@@ -700,5 +787,319 @@ describe("revision page banner", () => {
     expect(html).toContain("textContent");
     expect(html).not.toContain("innerHTML");
     expect(html).toContain("/^[A-Za-z0-9._-]{1,64}$/.test(c.supersededBy)");
+  });
+});
+
+describe("--add-loader", () => {
+  // Byte-identical to krashidbuilt/cadkit tests/test_viewer.py REVIEW_LOADER_BLOCK (the block
+  // cadkit's viewer.html carries): a page built by a newer cadkit counts as already done.
+  const CADKIT_BLOCK =
+    '<script id="cadkit-review-loader">(function(){if(location.protocol==="https:"&&' +
+    "/^\\/[a-z0-9-]+\\/[A-Za-z0-9._-]+\\/$/.test(location.pathname))" +
+    '{var s=document.createElement("script");s.src="/_review/notes/v1/loader.js";' +
+    "s.defer=true;document.head.appendChild(s);}})();</script>";
+  const KEY = "passport/r1/index.html";
+  const PAGE =
+    '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>T</title>\n<style>\nbody{margin:0}\n</style>\n</head>\n<body>\n<canvas></canvas>\n<!-- 3d-status-banner:start -->\n<script>x()</script>\n<!-- 3d-status-banner:end -->\n</body>\n</html>\n';
+  const HEADERS = { cacheControl: "no-cache", contentType: "text/html; charset=utf-8", metadata: { origin: "cadkit" } };
+
+  const live = (page = PAGE, headers: object = HEADERS) => {
+    for (const [key, body] of [
+      [KEY, page],
+      ["passport/r1/face.json", "{}"],
+      ["passport/r1/status.json", "{}"],
+      ["passport/r1/renders/iso.png", "png"],
+      ["passport/index.json", '{"id":"passport","revisions":[{"rev":"r1"}]}'],
+      ["index.json", "{}"],
+    ]) {
+      mkdirSync(join(s3, key, ".."), { recursive: true });
+      writeFileSync(join(s3, key), body);
+    }
+    mkdirSync(join(tmp, "meta", "passport", "r1"), { recursive: true });
+    writeFileSync(join(tmp, "meta", `${KEY}.meta.json`), JSON.stringify({ ...headers, versionId: "VOLD1" }));
+  };
+  const addLoader = (extra: string[] = [], envExtra: NodeJS.ProcessEnv = {}) =>
+    sh(["--project", "passport", "--add-loader", "r1", ...extra], envExtra);
+  const puts = () => calls().filter((c) => c[0] === "s3api" && c[1] === "put-object");
+
+  const bootstrap = (href: string) => {
+    const src = `const U=new URL(${JSON.stringify(href)});const appended=[];
+globalThis.location={protocol:U.protocol,pathname:U.pathname};
+globalThis.document={createElement:t=>({tagName:t}),head:{appendChild:e=>appended.push(e.src)}};
+${CADKIT_BLOCK.replace(/^<script[^>]*>/, "").replace(/<\/script>$/, "")}
+process.stdout.write(JSON.stringify(appended));`;
+    const r = spawnSync("node", ["-"], { input: src, encoding: "utf-8" });
+    expect(r.status, r.stderr).toBe(0);
+    return JSON.parse(r.stdout);
+  };
+
+  test("inserts cadkit's block, byte for byte, on its own line before </head>", () => {
+    const src = join(tmp, "in.html");
+    const out = join(tmp, "out.html");
+    writeFileSync(src, PAGE);
+    const r = py(["page", "loader", src, out, KEY]);
+    expect(r.status).toBe(0);
+    expect(readFileSync(out, "utf-8")).toBe(PAGE.replace("</style>\n</head>", `</style>\n${CADKIT_BLOCK}\n</head>`));
+    expect(r.stdout).toBe(`--- live/${KEY}\n+++ new/${KEY}\n@@ -8,2 +8,3 @@\n </style>\n+${CADKIT_BLOCK}\n </head>\n`);
+    // A page cadkit built with the block is already done; a different loader is not touched.
+    writeFileSync(src, readFileSync(out, "utf-8"));
+    expect(py(["page", "loader", src, join(tmp, "o2.html"), KEY]).status).toBe(3);
+    writeFileSync(src, '<head><script src="/_review/notes/v1/loader.js"></script></head>');
+    expect(py(["page", "loader", src, join(tmp, "o3.html"), KEY]).status).toBe(2);
+    writeFileSync(src, "<body>no head</body>");
+    expect(py(["page", "loader", src, join(tmp, "o4.html"), KEY]).status).toBe(2);
+    expect(
+      existsSync(join(tmp, "o2.html")) || existsSync(join(tmp, "o3.html")) || existsSync(join(tmp, "o4.html")),
+    ).toBe(false);
+  });
+
+  test("the bootstrap requests the loader only on an https revision page", () => {
+    for (const href of [
+      "file:///Users/me/out/index.html",
+      "http://localhost:8000/passport/r1/",
+      "https://3d.krashidbuilt.com/",
+      "https://3d.krashidbuilt.com/passport/",
+      "https://3d.krashidbuilt.com/passport/r1/index.html",
+      "https://3d.krashidbuilt.com/_site/r1/",
+    ]) {
+      expect(bootstrap(href), href).toEqual([]);
+    }
+    expect(bootstrap("https://3d.kb.3njoy.net/passport/r1/")).toEqual(["/_review/notes/v1/loader.js"]);
+  });
+
+  test("writes only the page, differing by the block, with the same headers, and invalidates two paths", () => {
+    live();
+    const before = snapshot();
+    const r = addLoader();
+    expect(r.status, r.stderr).toBe(0);
+    expect(changed(before, snapshot())).toEqual([KEY]);
+    expect(obj(KEY)).toBe(PAGE.replace("</head>", `${CADKIT_BLOCK}\n</head>`));
+    expect(meta(KEY)).toMatchObject(HEADERS);
+    expect(puts()).toHaveLength(1);
+    const put = puts()[0];
+    expect(put[put.indexOf("--if-match") + 1]).toBe(`"${createHash("md5").update(PAGE).digest("hex")}"`);
+    expect(writes()).toHaveLength(1); // the invalidation; no s3 cp/sync
+    expect(invalidated()).toEqual(["/passport/r1/", "/passport/r1/index.html"]);
+    expect(r.stdout).toContain(`+${CADKIT_BLOCK}`);
+    expect(r.stdout).toContain("previous VersionId: VOLD1");
+    expect(r.stdout).toContain("--copy-source '3d.example.com/passport/r1/index.html?versionId=VOLD1'");
+    expect(calls().some((c) => c[0] === "ssm")).toBe(false); // --bucket/--distribution-id given
+  });
+
+  test("a rerun resumes: writes nothing and invalidates the same two paths", () => {
+    live();
+    expect(addLoader().status).toBe(0);
+    const after = snapshot();
+    writeFileSync(join(tmp, "aws.log"), "");
+    const r = addLoader();
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("already on");
+    expect(changed(after, snapshot())).toEqual([]);
+    expect(puts()).toHaveLength(0);
+    expect(invalidated()).toEqual(["/passport/r1/", "/passport/r1/index.html"]);
+  });
+
+  test("a page changed between read and write is refused (ETag mismatch): nothing written or invalidated", () => {
+    live();
+    const r = addLoader([], { FAKE_AWS_CHANGE_AFTER_GET: "1" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("changed since it was read");
+    expect(obj(KEY)).toBe(`${PAGE}<!-- changed -->`);
+    expect(invalidated()).toEqual([]);
+  });
+
+  test("no defaults lost: missing headers fall back to no-cache and text/html; no metadata flag", () => {
+    live(PAGE, {});
+    expect(addLoader().status).toBe(0);
+    expect(meta(KEY)).toMatchObject({
+      cacheControl: "no-cache",
+      contentType: "text/html; charset=utf-8",
+      metadata: {},
+    });
+    expect(puts()[0]).not.toContain("--metadata");
+  });
+
+  test("an absent Cache-Control does not shift the Content-Type into its place", () => {
+    live(PAGE, { contentType: "text/html" });
+    expect(addLoader().status).toBe(0);
+    expect(meta(KEY)).toMatchObject({ cacheControl: "no-cache", contentType: "text/html" });
+  });
+
+  test("refuses other modes, a missing page and a foreign loader without writing", () => {
+    live();
+    const before = snapshot();
+    for (const extra of [
+      ["--set-status", "r1", "checked", "--reason", "x"],
+      ["--brief", briefFile("b.md")],
+      ["--dir", viewer("v")],
+      ["--rev", "r2"],
+      ["--title", "t"],
+    ]) {
+      const r = addLoader(extra);
+      expect(r.status, extra.join(" ")).toBe(2);
+    }
+    expect(sh(["--project", "passport", "--add-loader", "../x"]).status).toBe(2);
+    expect(calls()).toEqual([]);
+    expect(sh(["--project", "passport", "--add-loader", "nope"]).stderr).toContain("does not exist");
+    writeFileSync(join(s3, KEY), '<head><script src="/_review/notes/v1/loader.js"></script></head>');
+    const foreign = snapshot();
+    expect(addLoader().status).toBe(2);
+    expect(changed(foreign, snapshot())).toEqual([]);
+    expect(changed(before, foreign)).toEqual([KEY]);
+    expect(puts()).toHaveLength(0);
+    expect(invalidated()).toEqual([]);
+  });
+
+  test("--dry-run writes nothing", () => {
+    live();
+    const before = snapshot();
+    const r = addLoader(["--dry-run"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(changed(before, snapshot())).toEqual([]);
+    expect(puts()).toHaveLength(0);
+    expect(r.stdout).toContain("dry-run: aws s3api put-object");
+  });
+});
+
+describe("--strip-head-meta", () => {
+  // The two head lines cadkit's viewer.html carried before krashidbuilt/cadkit#10.
+  const HINT = '<meta name="claude:viewport-fit-sides" content="cover">';
+  const GEN = '<meta name="generator" content="cadkit viewer">';
+  const KEY = "passport/r1/index.html";
+  const CLEAN =
+    '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n<title>T</title>\n<style>\nbody{margin:0}\n</style>\n<script id="cadkit-review-loader">x()</script>\n</head>\n<body>\n<canvas></canvas>\n</body>\n</html>\n';
+  const PAGE = CLEAN.replace("<title>", `${HINT}\n${GEN}\n<title>`);
+  const HEADERS = { cacheControl: "no-cache", contentType: "text/html; charset=utf-8", metadata: { origin: "cadkit" } };
+
+  const live = (page = PAGE, headers: object = HEADERS) => {
+    for (const [key, body] of [
+      [KEY, page],
+      ["passport/r1/face.json", "{}"],
+      ["passport/r1/status.json", "{}"],
+      ["passport/r1/brief.json", "{}"],
+      ["passport/r1/renders/iso.png", "png"],
+      ["passport/index.json", '{"id":"passport","revisions":[{"rev":"r1"}]}'],
+      ["index.json", "{}"],
+    ]) {
+      mkdirSync(join(s3, key, ".."), { recursive: true });
+      writeFileSync(join(s3, key), body);
+    }
+    mkdirSync(join(tmp, "meta", "passport", "r1"), { recursive: true });
+    writeFileSync(join(tmp, "meta", `${KEY}.meta.json`), JSON.stringify({ ...headers, versionId: "VOLD1" }));
+  };
+  const strip = (extra: string[] = [], envExtra: NodeJS.ProcessEnv = {}) =>
+    sh(["--project", "passport", "--strip-head-meta", "r1", ...extra], envExtra);
+  const puts = () => calls().filter((c) => c[0] === "s3api" && c[1] === "put-object");
+  const helper = (page: string) => {
+    const src = join(tmp, "in.html");
+    const out = join(tmp, "out.html");
+    rmSync(out, { force: true });
+    writeFileSync(src, page);
+    const r = py(["page", "strip-meta", src, out, KEY]);
+    return { ...r, out: existsSync(out) ? readFileSync(out, "utf-8") : null };
+  };
+
+  test("deletes exactly the two lines and prints a two-line diff", () => {
+    const r = helper(PAGE);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.out).toBe(CLEAN);
+    expect(r.stdout).toBe(
+      `--- live/${KEY}\n+++ new/${KEY}\n@@ -5,4 +5,2 @@\n <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n-${HINT}\n-${GEN}\n <title>T</title>\n`,
+    );
+    // Either line on its own, and CRLF line ends, are stripped the same way.
+    expect(helper(CLEAN.replace("<title>", `${GEN}\n<title>`)).out).toBe(CLEAN);
+    expect(helper(CLEAN.replace("<title>", `${HINT}\n<title>`)).out).toBe(CLEAN);
+    const crlf = (s: string) => s.replace(/\n/g, "\r\n");
+    expect(helper(crlf(PAGE)).out).toBe(crlf(CLEAN));
+  });
+
+  test("a clean page is a no-op (exit 3); variants and pages without </head> are refused", () => {
+    expect(helper(CLEAN)).toMatchObject({ status: 3, out: null });
+    for (const page of [
+      CLEAN.replace("<title>", '<meta name="generator" content="something else">\n<title>'),
+      CLEAN.replace("<title>", '<meta name="claude:other" content="x">\n<title>'),
+      CLEAN.replace("<title>", `${HINT}${GEN}\n<title>`), // two on one line
+      CLEAN.replace("<title>", `  ${HINT}\n<title>`), // indented: not the exact line
+      PAGE.replace("</head>", `${HINT}</head>`), // runs into </head>
+      `${HINT}\n<body>no head</body>`,
+    ]) {
+      expect(helper(page), page).toMatchObject({ status: 2, out: null });
+    }
+    // Only the head counts: the same text in the body is content, left alone.
+    const body = PAGE.replace("<canvas>", `<pre>${GEN}</pre>\n<canvas>`);
+    expect(helper(body).out).toBe(CLEAN.replace("<canvas>", `<pre>${GEN}</pre>\n<canvas>`));
+  });
+
+  test("writes only the page, with the same headers and ETag condition, and invalidates two paths", () => {
+    live();
+    const before = snapshot();
+    const r = strip();
+    expect(r.status, r.stderr).toBe(0);
+    expect(changed(before, snapshot())).toEqual([KEY]);
+    expect(obj(KEY)).toBe(CLEAN);
+    expect(meta(KEY)).toMatchObject(HEADERS);
+    expect(puts()).toHaveLength(1);
+    const put = puts()[0];
+    expect(put[put.indexOf("--if-match") + 1]).toBe(`"${createHash("md5").update(PAGE).digest("hex")}"`);
+    expect(writes()).toHaveLength(1); // the invalidation; no s3 cp/sync
+    expect(invalidated()).toEqual(["/passport/r1/", "/passport/r1/index.html"]);
+    expect(r.stdout).toContain(`-${HINT}`);
+    expect(r.stdout).toContain("previous VersionId: VOLD1");
+    expect(r.stdout).toContain("--copy-source '3d.example.com/passport/r1/index.html?versionId=VOLD1'");
+  });
+
+  test("a rerun writes nothing, says so, and invalidates the same two paths", () => {
+    live();
+    expect(strip().status).toBe(0);
+    const after = snapshot();
+    writeFileSync(join(tmp, "aws.log"), "");
+    const r = strip();
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain("neither meta line is on");
+    expect(changed(after, snapshot())).toEqual([]);
+    expect(puts()).toHaveLength(0);
+    expect(invalidated()).toEqual(["/passport/r1/", "/passport/r1/index.html"]);
+  });
+
+  test("a page changed between read and write is refused: nothing written or invalidated", () => {
+    live();
+    const r = strip([], { FAKE_AWS_CHANGE_AFTER_GET: "1" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("changed since it was read");
+    expect(obj(KEY)).toBe(`${PAGE}<!-- changed -->`);
+    expect(invalidated()).toEqual([]);
+  });
+
+  test("refuses other modes, --add-loader with it, a missing page and a variant without writing", () => {
+    live();
+    for (const extra of [
+      ["--set-status", "r1", "checked", "--reason", "x"],
+      ["--brief", briefFile("b.md")],
+      ["--dir", viewer("v")],
+      ["--rev", "r2"],
+      ["--add-loader", "r1"],
+    ]) {
+      expect(strip(extra).status, extra.join(" ")).toBe(2);
+    }
+    expect(sh(["--project", "passport", "--strip-head-meta", "../x"]).status).toBe(2);
+    expect(calls()).toEqual([]);
+    expect(sh(["--project", "passport", "--strip-head-meta", "nope"]).stderr).toContain("does not exist");
+    writeFileSync(join(s3, KEY), PAGE.replace(GEN, '<meta name="generator" content="other">'));
+    const variant = snapshot();
+    expect(strip().status).toBe(2);
+    expect(changed(variant, snapshot())).toEqual([]);
+    expect(puts()).toHaveLength(0);
+    expect(invalidated()).toEqual([]);
+  });
+
+  test("--dry-run writes nothing", () => {
+    live();
+    const before = snapshot();
+    const r = strip(["--dry-run"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(changed(before, snapshot())).toEqual([]);
+    expect(puts()).toHaveLength(0);
+    expect(r.stdout).toContain("dry-run: aws s3api put-object");
+    expect(r.stdout).toContain(`-${GEN}`);
   });
 });

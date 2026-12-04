@@ -80,8 +80,12 @@ on push and pull_request. Same checks, no publish, no secret.
   whatever was never checked — lint debt in bankcli and qbcli, a build script
   that had never worked in airbnbcli and sagacli.
 
-Repos that are neither: printctl (Python) byte-compiles its scripts, slackcli
-carries its upstream fork's own CI.
+**Python** — gets `.gitea/workflows/verify.yml` calling
+`reusable-python-verify.yml@v1` on push to `main` and pull_request, with the
+repo's own single check command (see below).
+
+Repos that are none of these: printctl (Python) byte-compiles its scripts,
+slackcli carries its upstream fork's own CI.
 
 ## Reusable Workflows
 
@@ -101,6 +105,35 @@ jobs:
       run_build: true                 # Run build script (default: true)
       additional_install_directory: webview-ui  # Extra bun install (optional)
 ```
+
+### reusable-python-verify.yml
+
+Python verification with [uv](https://docs.astral.sh/uv/): checkout → install a
+pinned uv → run the repo's own check command. The command is required, so the
+repo keeps the one definition of "passing" (lint, types, tests) and CI runs the
+same thing people run locally. First used by
+precision-countertops/precision-engineering.
+
+```yaml
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-latest  # Gitea: a reusable-workflow caller without runs-on matches ANY runner
+    uses: krashidbuilt/actions/.github/workflows/reusable-python-verify.yml@v1
+    with:
+      command: uv run --locked python tools/check.py
+      # python_version: "3.12"   # default: the repo's .python-version / requires-python
+      # uv_version: "0.12.17"    # default pinned
+      # working_directory: .
+```
+
+The status check keeps the caller's name (`Verify / verify (pull_request)`), so
+switching an inline job to this workflow does not break a branch protection rule
+that requires it.
 
 ### reusable-deploy-frontend.yml
 
@@ -253,7 +286,14 @@ AWS_PROFILE=krashidbuilt scripts/3d-publish.sh --project passport --project-titl
 **Briefs and status.** A revision can carry a brief: a markdown file with a small front matter
 (title, one-line summary, `status`, optional `status_reason`, `parent`, `superseded_by`,
 `numbers` and `links`) and the sections `## What changed`, `## Limitations` and
-`## Recommendation`. `--brief` (workflow input `brief`) validates it before anything is uploaded
+`## Recommendation`. A `links` entry is `- <label>: <http(s) url>` or `- <label>: /<project>/<rev>/`.
+Clients read briefs on white-label hosts that serve the same paths, so a brief never shows a
+krashidbuilt.com address: link a page of the 3D site by its path (`/<project>/<rev>/`, also as a
+markdown link target), never `https://3d.krashidbuilt.com/...`. The check refuses a 3D-host URL
+in `links` or as a link target, a link to any other krashidbuilt.com host except
+`git.dsm.krashidbuilt.com` (the viewer hides that one from clients), and a krashidbuilt.com host
+in visible text (a bare URL, a link label, a code span, the title or summary), naming the line.
+`--brief` (workflow input `brief`) validates it before anything is uploaded
 and publishes `/<project>/<rev>/brief.json` + `brief.md`. The brief is fixed with the revision;
 its status is not. `/<project>/<rev>/status.json` holds the current status (`concept`, `checked`,
 `recommended`, `superseded`, `signed-off`), dated and with a reason, and the history newest
@@ -278,6 +318,40 @@ single-revision link shows "Superseded by <rev>" too (pages published before it 
 banner). `index.json`, `brief.json` and `status.json` can never be revision ids. The python
 helper is embedded in the script, so a single copied file (`git show
 origin/develop:scripts/3d-publish.sh > /tmp/3d-publish.sh`) still runs.
+
+**The review-notes loader on live pages.** cadkit's `viewer.html` carries a guarded bootstrap
+that, only over https at `/<project>/<rev>/`, loads `/_review/notes/v1/loader.js` (`file://`
+previews and every other path make no request). Revisions published before that cadkit get it
+with `--add-loader <rev>`, a mode of its own (refused with any other mode or publish flag):
+
+```sh
+scripts/3d-publish.sh --project passport --add-loader 16cd948-book-mjf-shifter [--dry-run]
+```
+
+It reads `/<project>/<rev>/index.html` with one `get-object` (body, ETag, `VersionId`, headers),
+inserts the exact block cadkit carries on its own line before `</head>`, and puts the page back
+with `--if-match <etag>` and the same `Cache-Control`, `Content-Type` and user metadata; a page
+that changed in between is refused (exit 2, nothing written). Then it invalidates exactly
+`/<project>/<rev>/` and `/<project>/<rev>/index.html`. A page that already has the block
+(rerun, or built by the new cadkit) is not written; the invalidation runs again, so an
+interrupted run is rerun, not refused. It writes no index, status, brief or sidecar. It prints
+the one-block diff and the previous `VersionId`, with the rollback command (copy that version
+back with `--metadata-directive COPY`, then the same invalidation). The bucket must be versioned.
+
+**Tool naming in old page heads.** Pages built before krashidbuilt/cadkit#10 carry two `<head>`
+lines that name a tool on white-label client hosts: `<meta name="claude:viewport-fit-sides"
+content="cover">` and `<meta name="generator" content="cadkit viewer">`. `--strip-head-meta <rev>`
+deletes exactly those whole lines and nothing else, with the same read, `--if-match` put, headers,
+invalidation, printed diff and rollback command as `--add-loader`:
+
+```sh
+scripts/3d-publish.sh --project passport --strip-head-meta 16cd948-book-mjf-shifter [--dry-run]
+```
+
+A page with neither line is not written (it says so; the invalidation runs again). A variant
+(another generator, another `claude:` meta, two on one line, one running into `</head>`), a page
+without `</head>`, or a result that differs from the live page by anything but deleted copies of
+those two lines is refused (exit 2, nothing written). Text in the body is never touched.
 
 **Index contract.** `/index.json` is `{"projects":[{"id","title","revisions":[{"rev","date","title","path":"/<p>/<rev>/","thumb":"/<p>/<rev>/renders/<png>"|null}]}]}`.
 Revisions are newest first by `date`, and `/<project>/index.json` is one element of `projects`.

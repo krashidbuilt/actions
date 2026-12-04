@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Publish one CAD project revision to https://3d.krashidbuilt.com, attach its brief, or change
-# its status.
+# Publish one CAD project revision to https://3d.krashidbuilt.com, attach its brief, change
+# its status, add the review-notes loader to a live revision page, or strip tool naming from its
+# <head>.
 #
 #   scripts/3d-publish.sh --project passport --project-title "Passport enclosure" \
 #     --rev "$(git rev-parse --short HEAD)" --title "Passport enclosure v0 (454261 cell)" \
@@ -10,6 +11,8 @@
 #   scripts/3d-publish.sh --project passport --rev <rev> --brief <file.md> [--at ISO]
 #   scripts/3d-publish.sh --project passport --set-status <rev> superseded --superseded-by <rev2> \
 #     --reason "replaced by the controls v3 set" [--at ISO]
+#   scripts/3d-publish.sh --project passport --add-loader <rev> [--dry-run]
+#   scripts/3d-publish.sh --project passport --strip-head-meta <rev> [--dry-run]
 #
 #   --project ID          /<project>/ folder: [a-z0-9][a-z0-9-]{0,62}
 #   --project-title TEXT  the project's name on the index (default: kept, else the id)
@@ -28,6 +31,18 @@
 #                         without a new revision; needs --reason, and --superseded-by for
 #                         superseded. Kept in /<project>/<rev>/status.json (history newest
 #                         first); the revision page shows "Superseded by <rev>" from it
+#   --add-loader REV      add the review-notes bootstrap (the block cadkit's viewer.html carries)
+#                         before </head> of REV's live index.html and nothing else: read with its
+#                         ETag, VersionId and headers, put back with --if-match and the same
+#                         headers (exit 2 if the page changed in between), then invalidate
+#                         /<project>/<rev>/ and its index.html. Already there = write nothing,
+#                         invalidate only (an interrupted run is rerun). Prints the diff and the
+#                         previous VersionId: rollback = copy that version back + invalidate
+#   --strip-head-meta REV delete the two head lines older cadkit pages carry (the
+#                         claude:viewport-fit-sides hint and the generator meta) from REV's live
+#                         index.html and nothing else; the same read, conditional put, invalidation
+#                         and rollback as --add-loader. Neither line there = write nothing. Any
+#                         other difference, or a variant of either meta, is refused (exit 2)
 #   --at ISO8601          when the brief or status change happened (default now; with --dir, the
 #                         --date). Orders the "last updated" view
 #   --bucket NAME         default: SSM /platform/3d/bucket
@@ -38,8 +53,14 @@
 # BRIEF FORMAT (checked before any upload, and by --validate-brief): front matter between
 # '---' lines with title (<= 100), summary (one line, <= 200), status, and optionally
 # status_reason, parent and superseded_by (revision ids), numbers ('  - <label>: <value>', <= 12)
-# and links ('  - <label>: <http(s) url>', <= 10); then markdown with the H2 sections
-# '## What changed', '## Limitations' and '## Recommendation' (others allowed). <= 32 KiB.
+# and links ('  - <label>: <http(s) url>' or '  - <label>: /<project>/<rev>/', <= 10); then
+# markdown with the H2 sections '## What changed', '## Limitations' and '## Recommendation'
+# (others allowed). <= 32 KiB. Clients read briefs on white-label hosts that serve the same paths,
+# so a brief never shows a krashidbuilt.com address: a page of the 3D site is linked by its path
+# (/<project>/<rev>/, also as a markdown link target), never as https://3d.krashidbuilt.com/...;
+# a krashidbuilt.com host in visible text (a bare URL, a link label, a title) is refused, and so is
+# a link to any krashidbuilt.com host but git.dsm.krashidbuilt.com (the viewer hides that one from
+# clients).
 #
 # A revision is immutable: a new sha is a new folder, and publishing a rev that is already in
 # the index is refused. A brief or status change writes only brief.json, brief.md, status.json
@@ -68,6 +89,15 @@ write_helper() {
                                                change a revision's status (THREED_* env)
     3d-publish.py index root SRC_DIR OUT_JSON  rebuild /index.json from every project
     3d-publish.py page inject IN_HTML OUT_HTML add the status banner (exit 3: unchanged)
+    3d-publish.py page loader IN_HTML OUT_HTML add the review-notes bootstrap before </head> and
+                                               print the diff (exit 3: already there, 2: refused)
+    3d-publish.py page strip-meta IN_HTML OUT_HTML
+                                               delete STRIP_LINES from <head> and print the diff
+                                               (exit 3: neither there, 2: refused)
+    3d-publish.py object fields RESP_JSON META_JSON
+                                               ETag, VersionId, Cache-Control, Content-Type of a
+                                               get-object response (\x1f separated); user metadata
+                                               to META_JSON
 
 Embedded in 3d-publish.sh (write_helper) so one copy of the script is enough.
 
@@ -87,6 +117,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import urlsplit
 
 STATUSES = ("concept", "checked", "recommended", "superseded", "signed-off")
 REV_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -98,6 +129,22 @@ MAX_TITLE, MAX_SUMMARY, MAX_REASON = 100, 200, 300
 MAX_NUMBERS, MAX_LINKS, MAX_CELL = 12, 10, 60
 EXCERPT = 280
 ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9:.]+Z?)?$")
+
+# Briefs are shown on the staff host and on white-label client hosts that serve the same
+# /<project>/<rev>/ paths, so a brief never shows a krashidbuilt.com address and links a page of
+# the site by its path. A same-site path is the viewer's safePath rule (site-content/3d/index.html
+# in krashidbuilt/infrastructure), kept in step with it:
+#   /^\/[A-Za-z0-9._~/-]*$/.test(p) && !p.includes("..") && !p.includes("//")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+# The 3D review site's staff host. The bucket is named after it (SSM /platform/3d/bucket), but a
+# brief is checked before the bucket is known (--validate-brief needs only python3).
+REVIEW_HOSTS = ("3d.krashidbuilt.com",)
+# The viewer's STAFF_ONLY_HOSTS: it drops links to these for clients, so they may be link targets.
+STAFF_ONLY_HOSTS = ("git.dsm.krashidbuilt.com",)
+INTERNAL_HOST_RE = re.compile(r"(?<![A-Za-z0-9-])(?:[A-Za-z0-9-]+\.)*krashidbuilt\.com(?![A-Za-z0-9-])", re.I)
+# The viewer's inline markdown (INLINE): a code span shows its text, a link its label only.
+MD_INLINE_RE = re.compile(r"(`([^`]+)`)|(\[([^\]]+)\]\(([^)\s]+)\))")
+FENCE_RE = re.compile(r"^\s*```")
 
 
 class BriefError(Exception):
@@ -201,6 +248,78 @@ def parse_sections(body: str, errors: list[str]) -> list[dict]:
     return sections
 
 
+def safe_path(p: str) -> bool:
+    return bool(SAFE_PATH_RE.match(p)) and ".." not in p and "//" not in p
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _as_path(url: str) -> str:
+    """The same page as a same-site path, for the error message."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "/<project>/<rev>/"
+    path = parts.path or "/"
+    return path + (f"#{parts.fragment}" if parts.fragment else "") if safe_path(path) else "/<project>/<rev>/"
+
+
+def check_href(where: str, url: str, errors: list[str]) -> None:
+    """A link the viewer shows to clients: no 3D review host, no other krashidbuilt.com host
+    (a staff-only host is fine: the viewer drops it for clients)."""
+    host = _host(url)
+    if host in REVIEW_HOSTS:
+        errors.append(
+            f"{where}: {url} is on the staff host {host}, which clients must never see;"
+            f" link the page by its path instead: {_as_path(url)} (/<project>/<rev>/ works on every host)"
+        )
+    elif host not in STAFF_ONLY_HOSTS and INTERNAL_HOST_RE.fullmatch(host):
+        errors.append(
+            f"{where}: {url} shows the internal host {host} to clients (only links to"
+            f" {', '.join(STAFF_ONLY_HOSTS)} are hidden from them); link a 3D page by its path: /<project>/<rev>/"
+        )
+
+
+def check_visible(where: str, text: str, errors: list[str]) -> None:
+    """Text a client reads (not a link target) never names a krashidbuilt.com host."""
+    m = INTERNAL_HOST_RE.search(text)
+    if m:
+        errors.append(
+            f"{where}: '{m.group(0)}' is visible text, and clients must never see a krashidbuilt.com address;"
+            " link a 3D page by its path, e.g. [label](/<project>/<rev>/), or drop the address"
+        )
+
+
+def check_body(body: str, first_line: int, errors: list[str]) -> None:
+    """Every visible line of the markdown body, and every link target, as the viewer renders it:
+    code spans and fenced blocks show their text, a link shows its label and is checked as a link."""
+    fenced = False
+    for i, line in enumerate(body.split("\n")):
+        where = f"line {first_line + i}"
+        if FENCE_RE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            check_visible(where, line, errors)
+            continue
+        targets: list[str] = []
+
+        def visible(m: re.Match) -> str:
+            if m.group(1):
+                return m.group(2)
+            targets.append(m.group(5))
+            return m.group(4)
+
+        check_visible(where, MD_INLINE_RE.sub(visible, line), errors)
+        for url in targets:
+            check_href(f"{where}: link target", url, errors)
+
+
 def plain(markdown: str, limit: int = EXCERPT) -> str:
     """Markdown → one line of plain text for the index card's hover (rendered as text, never HTML)."""
     out = []
@@ -263,25 +382,38 @@ def parse_brief(text: str) -> dict:
         label, value = m.group(1).strip(), m.group(2).strip()
         if len(label) > MAX_CELL or len(value) > MAX_CELL:
             errors.append(f"line {n}: number label and value are at most {MAX_CELL} characters each")
+        check_visible(f"line {n}", f"{label} {value}", errors)
         numbers.append({"label": label, "value": value})
     if len(numbers) > MAX_NUMBERS:
         errors.append(f"{len(numbers)} numbers (at most {MAX_NUMBERS})")
 
     links = []
     for n, item in meta.get("links", []):
-        m = re.match(r"^(.+?):\s+(https?://\S+)$", _scalar(item))
+        m = re.match(r"^(.+?):\s+(https?://\S+|/\S*)$", _scalar(item))
         if not m:
-            errors.append(f"line {n}: a link is '- <label>: <http(s) url>'")
+            errors.append(f"line {n}: a link is '- <label>: <http(s) url or /<project>/<rev>/ path>'")
             continue
         label, url = m.group(1).strip(), m.group(2)
         if len(label) > MAX_CELL:
             errors.append(f"line {n}: link label is at most {MAX_CELL} characters")
-        if re.search(r"[\s<>\"'`]", url):
+        if url.startswith("/"):
+            if not safe_path(url):
+                errors.append(
+                    f"line {n}: a link path is a same-site path like /<project>/<rev>/: letters, digits,"
+                    f" . _ ~ - and /, no '..' and no '//' (got '{url}')"
+                )
+        elif re.search(r"[\s<>\"'`]", url):
             errors.append(f"line {n}: the link URL has characters a URL cannot have")
+        else:
+            check_href(f"line {n}", url, errors)
+        check_visible(f"line {n}: link label", label, errors)
         links.append({"label": label, "url": url})
     if len(links) > MAX_LINKS:
         errors.append(f"{len(links)} links (at most {MAX_LINKS})")
 
+    for key in ("title", "summary", "status_reason"):
+        check_visible(f"'{key}'", str(meta.get(key, "")), errors)
+    check_body(body, len(text.split("\n")) - len(body.split("\n")) + 1, errors)
     sections = parse_sections(body, errors)
     if errors:
         raise BriefError(errors)
@@ -589,6 +721,98 @@ def inject_banner(html: str) -> str:
     return html + "\n" + BANNER + "\n" if at == -1 else html[:at] + BANNER + "\n" + html[at:]
 
 
+# ---------------------------------------------------------------------------- review-notes loader
+
+# The guarded bootstrap that loads the review-notes UI on a live revision page: only over https
+# at /<project>/<rev>/ does it append <script src="/_review/notes/v1/loader.js" defer>; file://
+# previews and every other path make no request. Byte-identical to the block cadkit's viewer.html
+# carries (krashidbuilt/cadkit, tests/test_viewer.py REVIEW_LOADER_BLOCK), so a page built by a
+# newer cadkit already has it. This is the only copy in this script.
+LOADER_BLOCK = (
+    '<script id="cadkit-review-loader">(function(){if(location.protocol==="https:"&&'
+    r'/^\/[a-z0-9-]+\/[A-Za-z0-9._-]+\/$/.test(location.pathname))'
+    '{var s=document.createElement("script");s.src="/_review/notes/v1/loader.js";'
+    's.defer=true;document.head.appendChild(s);}})();</script>'
+)
+LOADER_MARKERS = ('id="cadkit-review-loader"', "/_review/notes/v1/loader.js")
+
+
+class LoaderError(Exception):
+    pass
+
+
+def inject_loader(html: str) -> str | None:
+    """The page with LOADER_BLOCK on its own line before </head>; None when it is already there.
+    Refuses a page with a different loader (edited by hand or an older block) or no </head>."""
+    if LOADER_BLOCK in html:
+        return None
+    if any(m in html for m in LOADER_MARKERS):
+        raise LoaderError("the page has a different review-notes loader; not touching it")
+    at = html.lower().find("</head>")
+    if at == -1:
+        raise LoaderError("the page has no </head>")
+    return html[:at] + LOADER_BLOCK + "\n" + html[at:]
+
+
+def loader_diff(old: str, new: str, name: str) -> str:
+    import difflib
+
+    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                        f"live/{name}", f"new/{name}", n=1))
+
+
+# ---------------------------------------------------------------------------- head meta strip
+
+# The two <head> lines cadkit's viewer.html carried before krashidbuilt/cadkit#10: a viewport hint
+# for another host's viewer and a generator meta naming the tool. Revision pages are served on
+# white-label client hosts, so --strip-head-meta deletes exactly these lines and nothing else.
+STRIP_LINES = (
+    '<meta name="claude:viewport-fit-sides" content="cover">',
+    '<meta name="generator" content="cadkit viewer">',
+)
+STRIP_MARKERS = ("claude:", 'name="generator"')
+
+
+def strip_head_meta(html: str) -> str | None:
+    """The page without STRIP_LINES in its <head>; None when neither is there. Refuses a page with
+    no </head> or a variant of either meta (another content, two on one line) left after the strip."""
+    at = html.lower().find("</head>")
+    if at == -1:
+        raise LoaderError("the page has no </head>")
+    head = html[:at].splitlines(True)
+    # The last line may run into </head> (no newline): it is kept whole, never stripped.
+    kept = [ln for ln in head if not (ln.endswith("\n") and ln.rstrip("\r\n") in STRIP_LINES)]
+    if any(m in ln for ln in kept for m in STRIP_MARKERS):
+        raise LoaderError("the head has a claude: or generator meta this mode does not know; not touching it")
+    if len(kept) == len(head):
+        return None
+    out = "".join(kept) + html[at:]
+    check_only_stripped(html, out)
+    return out
+
+
+def check_only_stripped(old: str, new: str) -> None:
+    """Refuse unless NEW is OLD with whole STRIP_LINES lines deleted and every other byte equal:
+    every opcode is an equal run (byte-equal lines) or a delete of STRIP_LINES lines only."""
+    import difflib
+
+    a, b = old.splitlines(True), new.splitlines(True)
+    for op, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op != "delete" or any(ln.rstrip("\r\n") not in STRIP_LINES for ln in a[i1:i2]):
+            raise LoaderError("the stripped page differs by more than the two meta lines; refusing")
+
+
+def object_fields(resp_path: str, meta_path: str) -> str:
+    resp = load_json(resp_path)
+    save_json(meta_path, resp.get("Metadata") or {})
+    fields = [resp.get(k) or "" for k in ("ETag", "VersionId", "CacheControl", "ContentType")]
+    if any("\x1f" in f or "\n" in f for f in fields):
+        raise LoaderError("unexpected control character in the object's headers")
+    return "\x1f".join(fields)  # not whitespace: bash `read` keeps an empty field
+
+
 # ---------------------------------------------------------------------------- CLI
 
 
@@ -648,6 +872,29 @@ def main(argv: list[str]) -> int:
         if (group, cmd) == ("index", "root"):
             print("index:", ", ".join(index_root(args[0], args[1])))
             return 0
+        if (group, cmd) == ("page", "loader"):
+            with open(args[0], encoding="utf-8", newline="") as f:
+                html = f.read()
+            out = inject_loader(html)
+            if out is None:
+                return 3  # already there: nothing to upload
+            with open(args[1], "w", encoding="utf-8", newline="") as f:
+                f.write(out)
+            sys.stdout.write(loader_diff(html, out, args[2] if len(args) > 2 else "index.html"))
+            return 0
+        if (group, cmd) == ("page", "strip-meta"):
+            with open(args[0], encoding="utf-8", newline="") as f:
+                html = f.read()
+            out = strip_head_meta(html)
+            if out is None:
+                return 3  # neither line there: nothing to upload
+            with open(args[1], "w", encoding="utf-8", newline="") as f:
+                f.write(out)
+            sys.stdout.write(loader_diff(html, out, args[2] if len(args) > 2 else "index.html"))
+            return 0
+        if (group, cmd) == ("object", "fields"):
+            print(object_fields(args[0], args[1]))
+            return 0
         if (group, cmd) == ("page", "inject"):
             with open(args[0], encoding="utf-8") as f:
                 html = f.read()
@@ -661,6 +908,9 @@ def main(argv: list[str]) -> int:
         for err in e.errors:
             print(f"3d-publish: {err}", file=sys.stderr)
         return 2
+    except LoaderError as e:
+        print(f"3d-publish: {e}", file=sys.stderr)
+        return 2
     print(f"3d-publish.py: unknown command {group} {cmd}", file=sys.stderr)
     return 2
 
@@ -671,7 +921,7 @@ PY
 }
 
 usage() {
-	sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,66p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 }
 
@@ -688,7 +938,7 @@ if [[ "${1:-}" == "--validate-brief" ]]; then
 fi
 
 project="" project_title="" rev="" title="" dir="" renders="" thumb="" date="" bucket="" dist="" dry=0
-brief="" replace_brief=0 status_rev="" status="" reason="" superseded_by="" at=""
+brief="" replace_brief=0 loader_rev="" strip_rev="" status_rev="" status="" reason="" superseded_by="" at=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--project) project="${2:-}"; shift 2 ;;
@@ -701,6 +951,8 @@ while [[ $# -gt 0 ]]; do
 		--date) date="${2:-}"; shift 2 ;;
 		--brief) brief="${2:-}"; shift 2 ;;
 		--replace-brief) replace_brief=1; shift ;;
+		--add-loader) loader_rev="${2:-}"; shift 2 ;;
+		--strip-head-meta) strip_rev="${2:-}"; shift 2 ;;
 		--set-status) status_rev="${2:-}"; status="${3:-}"; shift 3 || shift $# ;;
 		--reason) reason="${2:-}"; shift 2 ;;
 		--superseded-by) superseded_by="${2:-}"; shift 2 ;;
@@ -723,7 +975,21 @@ rev_ok() {
 iso_ok() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9:.]+Z?)?$ ]]; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-if [[ -n "$status_rev" ]]; then
+# --add-loader and --strip-head-meta edit only the live revision page: one helper command each.
+page_flag="" page_rev="" page_cmd=""
+[[ -z "$loader_rev" ]] || { page_flag=--add-loader page_rev="$loader_rev" page_cmd=loader; }
+if [[ -n "$strip_rev" ]]; then
+	[[ -z "$page_flag" ]] || die "--add-loader and --strip-head-meta are separate runs"
+	page_flag=--strip-head-meta page_rev="$strip_rev" page_cmd=strip-meta
+fi
+if [[ -n "$page_flag" ]]; then
+	mode=page
+	[[ -z "$dir$brief$renders$thumb$title$date$status_rev$reason$superseded_by$at$project_title" && $replace_brief -eq 0 ]] ||
+		die "${page_flag} changes only the revision page; run it on its own"
+	rev_ok "$page_rev" || die "${page_flag} takes a revision id (got '${page_rev}')"
+	[[ -z "$rev" || "$rev" == "$page_rev" ]] || die "--rev and ${page_flag} name different revisions"
+	rev="$page_rev"
+elif [[ -n "$status_rev" ]]; then
 	mode=status
 	[[ -z "$dir$brief$renders$thumb$title$date" ]] || die "--set-status changes only the status; run it on its own"
 	rev_ok "$status_rev" || die "--set-status takes a revision id (got '${status_rev}')"
@@ -734,7 +1000,7 @@ elif [[ -n "$dir" ]]; then
 	mode=publish
 else
 	mode=brief
-	[[ -n "$brief" ]] || die "nothing to do: give --dir (publish), --brief (attach a brief) or --set-status"
+	[[ -n "$brief" ]] || die "nothing to do: give --dir (publish), --brief (attach a brief), --set-status, --add-loader or --strip-head-meta"
 	[[ -z "$renders$thumb$title$date" ]] || die "--renders/--thumb/--title/--date need --dir (a publish)"
 fi
 [[ "$mode" == status || -z "$reason$superseded_by" ]] || die "--reason and --superseded-by go with --set-status"
@@ -792,6 +1058,48 @@ read_optional() {
 	grep -qE '\(404\)|NoSuchKey|does not exist|Not Found' "$work/read.err" && return 1
 	die "cannot read ${base}/$1: $(cat "$work/read.err")"
 }
+
+# --add-loader / --strip-head-meta: the revision page, and nothing else. One get-object gives the
+# body and the ETag, VersionId and headers of that same version; the put is conditional on that ETag.
+if [[ "$mode" == page ]]; then
+	key="${prefix}/index.html"
+	if ! aws s3api get-object --bucket "$bucket" --key "$key" "$work/live.html" >"$work/live.json" 2>"$work/read.err"; then
+		grep -qE '\(404\)|NoSuchKey|does not exist|Not Found' "$work/read.err" &&
+			die "s3://${bucket}/${key} does not exist; publish the revision first"
+		die "cannot read s3://${bucket}/${key}: $(cat "$work/read.err")"
+	fi
+	IFS=$'\x1f' read -r etag version cache_control content_type < <(python3 -I "$helper" object fields "$work/live.json" "$work/live.meta.json") ||
+		die "cannot read the headers of s3://${bucket}/${key}"
+	[[ -n "$etag" ]] || die "s3://${bucket}/${key} came back without an ETag"
+	[[ -n "$version" && "$version" != "null" ]] ||
+		die "s3://${bucket}/${key} has no VersionId (bucket versioning off?): no rollback handle, refusing"
+	loader_paths=("/${prefix}/" "/${prefix}/index.html")
+	rc=0
+	python3 -I "$helper" page "$page_cmd" "$work/live.html" "$work/page.html" "$key" || rc=$?
+	if [[ $rc -eq 3 && "$page_cmd" == loader ]]; then
+		echo "the loader is already on s3://${bucket}/${key} (VersionId ${version}): nothing written, invalidating only"
+	elif [[ $rc -eq 3 ]]; then
+		echo "neither meta line is on s3://${bucket}/${key} (VersionId ${version}): nothing written, invalidating only"
+	elif [[ $rc -eq 0 ]]; then
+		put=(aws s3api put-object --bucket "$bucket" --key "$key" --body "$work/page.html" --if-match "$etag"
+			--cache-control "${cache_control:-no-cache}" --content-type "${content_type:-text/html; charset=utf-8}")
+		[[ "$(cat "$work/live.meta.json")" == "{}" ]] || put+=(--metadata "file://$work/live.meta.json")
+		if ! run "${put[@]}" --query VersionId --output text >"$work/put.out" 2>"$work/put.err"; then
+			grep -qE 'PreconditionFailed|\(412\)|ConditionalRequestConflict|\(409\)' "$work/put.err" &&
+				die "s3://${bucket}/${key} changed since it was read (ETag ${etag}); nothing written, rerun"
+			die "cannot write s3://${bucket}/${key}: $(cat "$work/put.err")"
+		fi
+		cat "$work/put.out"
+		echo "previous VersionId: ${version}"
+		echo "rollback: aws s3api copy-object --bucket ${bucket} --key ${key} --copy-source '${bucket}/${key}?versionId=${version}' --metadata-directive COPY && aws cloudfront create-invalidation --distribution-id ${dist} --paths ${loader_paths[*]}"
+	else
+		exit 2
+	fi
+	run aws cloudfront create-invalidation --distribution-id "$dist" --paths "${loader_paths[@]}" \
+		--query Invalidation.Id --output text
+	echo "https://${bucket}/${prefix}/"
+	exit 0
+fi
 
 # The renders' file names, thumbnail first, for the index page's carousel.
 render_names=""
