@@ -80,8 +80,12 @@ on push and pull_request. Same checks, no publish, no secret.
   whatever was never checked — lint debt in bankcli and qbcli, a build script
   that had never worked in airbnbcli and sagacli.
 
-Repos that are neither: printctl (Python) byte-compiles its scripts, slackcli
-carries its upstream fork's own CI.
+**Python** — gets `.gitea/workflows/verify.yml` calling
+`reusable-python-verify.yml@v1` on push to `main` and pull_request, with the
+repo's own single check command (see below).
+
+Repos that are none of these: printctl (Python) byte-compiles its scripts,
+slackcli carries its upstream fork's own CI.
 
 ## Reusable Workflows
 
@@ -101,6 +105,35 @@ jobs:
       run_build: true                 # Run build script (default: true)
       additional_install_directory: webview-ui  # Extra bun install (optional)
 ```
+
+### reusable-python-verify.yml
+
+Python verification with [uv](https://docs.astral.sh/uv/): checkout → install a
+pinned uv → run the repo's own check command. The command is required, so the
+repo keeps the one definition of "passing" (lint, types, tests) and CI runs the
+same thing people run locally. First used by
+precision-countertops/precision-engineering.
+
+```yaml
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  verify:
+    runs-on: ubuntu-latest  # Gitea: a reusable-workflow caller without runs-on matches ANY runner
+    uses: krashidbuilt/actions/.github/workflows/reusable-python-verify.yml@v1
+    with:
+      command: uv run --locked python tools/check.py
+      # python_version: "3.12"   # default: the repo's .python-version / requires-python
+      # uv_version: "0.12.17"    # default pinned
+      # working_directory: .
+```
+
+The status check keeps the caller's name (`Verify / verify (pull_request)`), so
+switching an inline job to this workflow does not break a branch protection rule
+that requires it.
 
 ### reusable-deploy-frontend.yml
 
